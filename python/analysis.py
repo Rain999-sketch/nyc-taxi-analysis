@@ -52,11 +52,14 @@ print("\n---- DATA VALIDATION ----")
 bad_times = (sw['tpep_dropoff_datetime'] <= sw['tpep_pickup_datetime']).sum()
 print(f"Rows with dropoff <= pickup: {bad_times}")
 
-# Checking airport fee columns
+# Checking airport fee columns before merging
 both_nonzero = ((sw['Airport_fee_20'] > 0) & (sw['airport_fee_21'] > 0)).sum()
 print(f"Rows with both airport fees non-zero: {both_nonzero}")
 print(f"Rows with Airport_fee_20 > 0: {(sw['Airport_fee_20'] > 0).sum()}")
 print(f"Rows with airport_fee_21 > 0: {(sw['airport_fee_21'] > 0).sum()}")
+
+sw['airport_fee'] = (sw['Airport_fee_20'] + sw['airport_fee_21']).astype('float32')
+sw.drop(columns=['Airport_fee_20', 'airport_fee_21'], inplace=True)
 
 # Checking unique values in categorical columns
 for col in ['VendorID', 'RatecodeID', 'payment_type', 'store_and_fwd_flag']:
@@ -64,20 +67,20 @@ for col in ['VendorID', 'RatecodeID', 'payment_type', 'store_and_fwd_flag']:
 
 # Comparing fare components sum to total_amount
 sw['calc_total'] = (
-    sw['fare_amount'] + sw['extra'] + sw['mta_tax'] + 
-    sw['tip_amount'] + sw['tolls_amount'] + 
+    sw['fare_amount'] + sw['extra'] + sw['mta_tax'] +
+    sw['tip_amount'] + sw['tolls_amount'] +
     sw['improvement_surcharge'] + sw['congestion_surcharge'] +
-    sw['Airport_fee_20'] + sw['airport_fee_21']
+    sw['airport_fee']
 )
 mismatch = (sw['calc_total'] - sw['total_amount']).abs() > 0.01
 print(f"Rows where components don't sum to total: {mismatch.sum()} ({mismatch.mean()*100:.2f}%)")
 
-print(f"Fraction with non-zero congestion surcharge:{(sw['congestion_surcharge'] != 0).mean():.4f}")
+print(f"Fraction with non-zero congestion surcharge: {(sw['congestion_surcharge'] != 0).mean():.4f}")
 diff = sw['calc_total'] - sw['total_amount']
 mismatched = sw[~np.isclose(sw['calc_total'], sw['total_amount'], atol=0.01)]
 matches_surcharge = np.isclose(
-    diff[mismatched.index], 
-    sw.loc[mismatched.index, 'congestion_surcharge'], 
+    diff[mismatched.index],
+    sw.loc[mismatched.index, 'congestion_surcharge'],
     atol=0.01
 )
 print(f"Fraction of mismatched rows where gap = congestion surcharge: {matches_surcharge.mean()*100:.2f}%")
@@ -87,9 +90,9 @@ print("\nMismatch rate by vendor:")
 print(sw.groupby('VendorID')['mismatch'].mean())
 
 failing = sw[mismatch].head(3)
-print(failing[['fare_amount', 'extra', 'mta_tax', 'tip_amount', 
+print(failing[['fare_amount', 'extra', 'mta_tax', 'tip_amount',
                'tolls_amount', 'improvement_surcharge', 'congestion_surcharge',
-               'Airport_fee_20', 'airport_fee_21', 'calc_total', 'total_amount']])
+               'airport_fee', 'calc_total', 'total_amount']])
 
 print("\n---- FEATURE ENGINEERING ----")
 
@@ -104,10 +107,13 @@ sw['pickup_day_of_week'] = sw['tpep_pickup_datetime'].dt.dayofweek  # 0=Mon, 6=S
 sw['pickup_month'] = sw['tpep_pickup_datetime'].dt.month
 
 # 3) Total surcharges
+v1_double = (sw['VendorID'] == 1) & np.isclose(
+    sw['calc_total'] - sw['total_amount'], sw['congestion_surcharge'], atol=0.01
+)
 sw['total_surcharges'] = (
     sw['extra'] + sw['mta_tax'] + sw['tolls_amount'] +
     sw['improvement_surcharge'] + sw['congestion_surcharge'] +
-    sw['Airport_fee_20'] + sw['airport_fee_21']
+    sw['airport_fee'] - np.where(v1_double, sw['congestion_surcharge'], 0.0)
 ).fillna(0)
 
 # Tip percentage
@@ -127,15 +133,6 @@ sw['tip_pct'] = sw['tip_pct'].astype('float32')
 
 # 6. Final summary
 print(f"New shape: {sw.shape[0]} rows, {sw.shape[1]} columns")
-print("\nNew features added (12 total, including bins):")
-print("  - distance_bin, fare_bin, duration_bin (for visualizations)")
-print("  - trip_duration_min")
-print("  - avg_speed_mph")
-print("  - fare_per_mile")
-print("  - pickup_hour, pickup_day_of_week, pickup_month")
-print("  - total_surcharges")
-print("  - tip_pct")
-print("  - is_weekend")
 print("\nSample of the new features:")
 print(sw[['trip_duration_min', 'avg_speed_mph', 'fare_per_mile', 'total_surcharges', 'tip_pct', 'is_weekend']].head())
 
@@ -167,21 +164,24 @@ thresholds = {
 print("\n---- OUTLIER COUNTS BY THRESHOLD ----")
 for col, threshold in thresholds.items():
     n = (sw[col] > threshold).sum()
-    pct = (n/len(sw))* 100
+    pct = (n / len(sw)) * 100
     print(f"{col}: {n} rows above {threshold} ({pct:.2f}%)")
 
 print("\n---- CREATING CLEANED DATASET ----")
-sw_eda = sw.sample(200000, random_state=42).copy()
-sw_eda['trip_distance'] = sw_eda['trip_distance'].clip(upper=100)
-sw_eda['fare_amount'] = sw_eda['fare_amount'].clip(upper=150)
-sw_eda['trip_duration_min'] = sw_eda['trip_duration_min'].clip(upper=180)
-sw_eda['avg_speed_mph'] = sw_eda['avg_speed_mph'].clip(upper=80)
-sw_eda['fare_per_mile'] = sw_eda['fare_per_mile'].clip(upper=20)
-sw_eda['tip_pct'] = sw_eda['tip_pct'].clip(upper=0.5)
+sw_eda_raw = sw.sample(200000, random_state=42).copy()
+valid_eda = (
+    (sw_eda_raw['fare_amount'] >= 3.0) & (sw_eda_raw['fare_amount'] < 150.0) &
+    (sw_eda_raw['trip_distance'] >= 0.05) & (sw_eda_raw['trip_distance'] < 100.0) &
+    (sw_eda_raw['trip_duration_min'] >= 1.0) & (sw_eda_raw['trip_duration_min'] < 180.0) &
+    (sw_eda_raw['avg_speed_mph'] < 80.0)
+)
+print(f"Filtered out {(~valid_eda).sum()} implausible/extreme rows ({(~valid_eda).mean()*100:.2f}%)")
+sw_eda = sw_eda_raw[valid_eda].copy()
+del sw_eda_raw
 print(f"Cleaned dataset shape: {sw_eda.shape}")
 
-sw_eda_sample = sw_eda.sample(10000, random_state=42)
-sw_eda_sample.to_csv('taxi_trips_eda_sample_small.csv', index=False)
+print("\n---- FILTERED EDA STATS ----")
+print(sw_eda[numeric_cols].describe(percentiles=[0.01, 0.25, 0.5, 0.75, 0.99]).T)
 
 print("\n---- BINNED DISTRIBUTIONS ----")
 
@@ -249,6 +249,8 @@ plt.show()
 plt.close()
 
 avg_fare_day = sw_eda.groupby('pickup_day_of_week')['fare_amount'].mean().reset_index()
+print("\nAverage Fare by Day of Week (0=Mon, 6=Sun):")
+print(avg_fare_day)
 plt.figure(figsize=(10, 6))
 sea.barplot(data=avg_fare_day, x='pickup_day_of_week', y='fare_amount')
 plt.title('Average Fare by Day of Week (0=Mon, 6=Sun)')
@@ -277,11 +279,21 @@ print("\nClean EDA complete.")
 
 print("\n---- 5 AM AIRPORT HYPOTHESIS TEST ----")
 
-# Method 1) Check RatecodeID distribution at 5 AM vs noon
-five_am = sw[sw['pickup_hour'] == 5]
-noon = sw[sw['pickup_hour'] == 12]
+cols_5am = ['pickup_hour', 'RatecodeID', 'PULocationID', 'DOLocationID',
+            'fare_amount', 'trip_distance', 'avg_speed_mph']
+valid_sw = (
+    (sw['fare_amount'] >= 3.0) & (sw['fare_amount'] < 150.0) &
+    (sw['trip_distance'] >= 0.05) & (sw['trip_distance'] < 100.0) &
+    (sw['trip_duration_min'] >= 1.0) & (sw['trip_duration_min'] < 180.0) &
+    (sw['avg_speed_mph'] < 80.0)
+)
+sw_valid = sw.loc[valid_sw, cols_5am].copy()
 
-print(f"5 AM trips: {len(five_am):,}")
+# Method 1) Check RatecodeID distribution at 5 AM vs noon
+five_am = sw_valid[sw_valid['pickup_hour'] == 5]
+noon = sw_valid[sw_valid['pickup_hour'] == 12]
+
+print(f"5 AM trips (filtered): {len(five_am):,}")
 print("\nRatecodeID distribution at 5 AM (%):")
 print((five_am['RatecodeID'].value_counts(normalize=True) * 100).round(2))
 
@@ -302,37 +314,48 @@ five_am_non_airport_fare = five_am[~five_am['PULocationID'].isin(airport_zones)]
 print(f"\n5 AM avg fare, Airport pickups: ${five_am_airport_fare:.2f}")
 print(f"5 AM avg fare, Non-airport pickups: ${five_am_non_airport_fare:.2f}")
 
-# Is the 5 AM spike airport-driven, or do non-airport trips also spike?
-sw['fare_c'] = sw['fare_amount'].clip(upper=150).astype('float64')
-sw['is_airport_trip'] = (
-    sw['PULocationID'].isin(airport_zones) |
-    sw['DOLocationID'].isin(airport_zones) |
-    sw['RatecodeID'].isin([2, 3])
+# Broader airport flag (pickups, dropoffs, or airport rate codes)
+sw_valid['is_airport_trip'] = (
+    sw_valid['PULocationID'].isin(airport_zones) |
+    sw_valid['DOLocationID'].isin(airport_zones) |
+    sw_valid['RatecodeID'].isin([2, 3])
 )
 
 by_hour = (
-    sw.groupby(['pickup_hour', 'is_airport_trip'])['fare_c']
-      .mean()
-      .unstack()
+    sw_valid.groupby(['pickup_hour', 'is_airport_trip'])['fare_amount']
+            .mean()
+            .unstack()
 )
 by_hour.columns = ['non_airport', 'airport']
-by_hour['all_trips'] = sw.groupby('pickup_hour')['fare_c'].mean()
+by_hour['all_trips'] = sw_valid.groupby('pickup_hour')['fare_amount'].mean()
 
 print("\nAverage fare by hour (airport vs non-airport):")
 print(by_hour.round(2))
 
-five_am_share = sw[sw['pickup_hour'] == 5]['is_airport_trip'].mean() * 100
-noon_share = sw[sw['pickup_hour'] == 12]['is_airport_trip'].mean() * 100
+five_am_share = sw_valid[sw_valid['pickup_hour'] == 5]['is_airport_trip'].mean() * 100
+noon_share = sw_valid[sw_valid['pickup_hour'] == 12]['is_airport_trip'].mean() * 100
 
 print(f"\nAirport-related share at 5 AM: {five_am_share:.2f}%")
 print(f"Airport-related share at 12 PM: {noon_share:.2f}%")
 
-print("\n---- 5 AM WITHOUT JFK ----")
-five_am_no_jfk = sw[(sw['pickup_hour'] == 5) & (sw['RatecodeID'] != 2)]
+print("\n---- 5 AM VS 12 PM WITHOUT JFK ----")
+five_am_no_jfk = sw_valid[(sw_valid['pickup_hour'] == 5) & (sw_valid['RatecodeID'] != 2)]
+noon_no_jfk = sw_valid[(sw_valid['pickup_hour'] == 12) & (sw_valid['RatecodeID'] != 2)]
 
-avg_fare_no_jfk = five_am_no_jfk['fare_amount'].mean()
-print(f"5 AM Average Fare (Without JFK): ${avg_fare_no_jfk:.2f}")
-print(f"5 AM Average Fare (With JFK): ${sw[sw['pickup_hour'] == 5]['fare_amount'].mean():.2f}")
+print(f"5 AM Average Fare (Without JFK): ${five_am_no_jfk['fare_amount'].mean():.2f}")
+print(f"5 AM Average Fare (With JFK):    ${five_am['fare_amount'].mean():.2f}")
+print(f"12 PM Average Fare (Without JFK): ${noon_no_jfk['fare_amount'].mean():.2f}")
+print(f"12 PM Average Fare (With JFK):    ${noon['fare_amount'].mean():.2f}")
+
+print("\n---- NON-AIRPORT DISTANCE & SPEED (HOURS 3-7) ----")
+non_air_3_7 = (
+    sw_valid[(~sw_valid['is_airport_trip']) & (sw_valid['pickup_hour'].isin([3, 4, 5, 6, 7]))]
+    .groupby('pickup_hour')[['fare_amount', 'trip_distance', 'avg_speed_mph']]
+    .mean()
+    .round(2)
+)
+print(non_air_3_7)
+del sw_valid
 
 print("\n---- CORRELATION HEATMAP ----")
 
@@ -364,11 +387,11 @@ plt.close()
 print("Correlation heatmap displayed.")
 
 print("\n---- SPEED VS FARE INVESTIGATION ----")
-corr_all = sw_eda[['fare_amount', 'avg_speed_mph']].corr().iloc[0,1]
+corr_all = sw_eda[['fare_amount', 'avg_speed_mph']].corr().iloc[0, 1]
 print(f"Correlation (All Trips): {corr_all:.2f}")
 
 short_trips = sw_eda[sw_eda['trip_distance'] < 3]
-corr_short = short_trips[['fare_amount', 'avg_speed_mph']].corr().iloc[0,1]
+corr_short = short_trips[['fare_amount', 'avg_speed_mph']].corr().iloc[0, 1]
 print(f"Correlation (Short Trips < 3 miles): {corr_short:.2f}")
 
 print("\n---- STATISTICAL TESTING ----")
@@ -389,7 +412,7 @@ se = np.sqrt(
 )
 ci_low = mean_diff - 1.96 * se
 ci_high = mean_diff + 1.96 * se
-print(f"Mean difference (weekend − weekday): ${mean_diff:.2f}")
+print(f"Mean difference (weekend - weekday): ${mean_diff:.2f}")
 print(f"95% CI: [${ci_low:.2f}, ${ci_high:.2f}]")
 
 if p_val < 0.05:
@@ -401,13 +424,12 @@ print("\n---- LINEAR REGRESSION MODEL ----")
 
 airport_zones = [1, 132, 138]
 sw_eda['is_airport_trip'] = (
-    sw_eda['PULocationID'].isin(airport_zones) | 
-    sw_eda['DOLocationID'].isin(airport_zones) | 
+    sw_eda['PULocationID'].isin(airport_zones) |
+    sw_eda['DOLocationID'].isin(airport_zones) |
     sw_eda['RatecodeID'].isin([2, 3])
 ).astype(int)
 
-# 1) features chosen
-
+# 1) Features chosen
 features = ['trip_distance', 'trip_duration_min', 'passenger_count', 'is_weekend', 'is_airport_trip']
 X = sw_eda[features]
 y = sw_eda['fare_amount']
@@ -454,11 +476,13 @@ for feature, coef in zip(features, model.coef_):
 print(f"  Intercept: {model.intercept_:.2f}")
 
 print("\n---- RESIDUAL PLOT ----")
+residuals = y_test - y_pred
 plt.figure(figsize=(8, 6))
-sea.residplot(x=y_test, y=y_pred, lowess=True, line_kws={'color': 'red', 'lw': 1})
-plt.xlabel('Actual Fare')
-plt.ylabel('Residuals')
-plt.title('Residual Plot')
+sea.scatterplot(x=y_pred, y=residuals, alpha=0.3)
+plt.axhline(0, color='red', linestyle='--', lw=1)
+plt.xlabel('Predicted Fare ($)')
+plt.ylabel('Residuals (Actual - Predicted) ($)')
+plt.title('Residuals vs Predicted Fare')
 plt.show()
 plt.close()
 
@@ -532,7 +556,7 @@ summary_sw = pd.DataFrame({
     ]
 })
 
-# 2) Coefficents dataframe
+# 2) Coefficients dataframe
 coef_sw = pd.DataFrame({
     'Feature': features + ['Intercept'],
     'Coefficient': list(model.coef_) + [model.intercept_]
@@ -542,11 +566,9 @@ with pd.ExcelWriter('taxi_analysis_report.xlsx', engine='xlsxwriter') as writer:
     summary_sw.to_excel(writer, sheet_name='Summary', index=False)
     coef_sw.to_excel(writer, sheet_name='Model Coefficients', index=False)
     weekend_compare.to_excel(writer, sheet_name='Weekend vs Weekday', index=False)
-    
     avg_fare_payment.to_excel(writer, sheet_name='Avg Fare by Payment', index=False)
     avg_fare_vendor.to_excel(writer, sheet_name='Avg Fare by Vendor', index=False)
     avg_tip_payment.to_excel(writer, sheet_name='Avg Tip by Payment', index=False)
-    
     corr_matrix.to_excel(writer, sheet_name='Correlation Matrix')
 
 print("Excel report saved as 'taxi_analysis_report.xlsx'")
